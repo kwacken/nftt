@@ -1,0 +1,6 @@
+(library
+ (name nftt)
+ (libraries ppxlib ppx_deriving bindlib sedlex menhirLib)
+ (preprocess (pps ppx_deriving.std sedlex.ppx))
+ (flags :standard -w +39))
+(menhir (modules parser) (flags --inspection --table --dump))
