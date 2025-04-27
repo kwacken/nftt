@@ -5,7 +5,10 @@ let expr2_of_expr1_box: Surf1.expr -> Surf2.expr box =
   let rec inner (ctx : (string * expr var) list) =
     function
     | Surf1.E_Const(c, l)  -> const c l
-    | Surf1.E_Var(x, _)    -> var (List.assoc x ctx)
+    | Surf1.E_Var(x, _)    ->
+      (match List.assoc_opt x ctx with
+       | None -> failwith (x ^ " is unbound")
+       | Some(x) -> var x)
     | Surf1.E_Bind((x, l), e, b) ->
       let v = new_var (mk_fvar l) x in
       bind (inner ctx e) v (inner ((x, v) :: ctx) b)

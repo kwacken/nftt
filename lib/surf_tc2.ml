@@ -2,178 +2,275 @@ open Surf
 open Surf2
 open Bindlib
 
-
-type ty =
-  | T_Lit of int
-  | T_Var of ty var
-  | T_Adj of int * ty
-  | T_Fun of ty * ty
-
-let lit : int -> ty box =
-  fun i -> box (T_Lit(i))
-
-let mk_fvar : ty var -> ty =
-  fun x -> T_Var(x)
-
-let var : ty var -> ty box =
-  box_var
-
-let adj : int -> ty box -> ty box =
-  fun i -> box_apply (fun b -> T_Adj(i, b))
-
-let func : ty box -> ty box -> ty box =
-  box_apply2 (fun a b -> T_Fun(a, b))
-
-let rec box_ty : ty -> ty box =
-  function
-  | T_Lit l -> lit l
-  | T_Var x -> var x
-  | T_Adj(i, t) -> adj i (box_ty t)
-  | T_Fun(t, u) -> func (box_ty t) (box_ty u)
-
-let reduc_ty (t : ty): ty =
-  let rec reduc_ty_ (t : ty) (adj : int): ty =
-    match (t : ty) with
-    | T_Lit _ | T_Var _ -> if adj <> 0 then T_Adj(adj, t) else t
-    | T_Adj (i, t) -> reduc_ty_ t (adj + i)
-    | T_Fun (t, u) -> T_Fun(reduc_ty_ t adj, reduc_ty_ u adj)
-  in reduc_ty_ t 0
-
-module Var = struct
-  type t = ty var
-  let compare = compare_vars
-end
-module FV = Set.Make(Var)
-
+module FV = Set.Make(String)
 type fv_set = FV.t
 
-let fv_ty : ty -> fv_set =
-  let rec fv (acc : fv_set) (t : ty) =
-    match t with
-    | T_Lit _ -> acc
-    | T_Var x -> FV.add x acc
-    | T_Adj (_, t) -> fv acc t
-    | T_Fun (t, u) -> fv (fv acc t) u
-  in fv FV.empty
+module Subst = Map.Make(String)
+type 'a subst = 'a Subst.t
 
-type cnstr = (ty * ty) list
-type asgn  = (ty var * ty) list
 
-let subst_free (v : ty var) (x : ty) (t : ty) =
-  subst (unbox (bind_var v (box_ty t))) x
-
-let solve_cnstr : cnstr -> asgn option =
-  let rec solve (acc : asgn) (ls : cnstr): asgn option =
-    match ls with
-    | [] -> Some (List.rev acc)
-    | hd :: tl -> (
-        match hd with
-        | (l, r) when l = r -> solve acc tl
-        | (T_Var x, ty)      ->
-          if FV.mem x (fv_ty ty) then None
-          else List.map (fun (l, r) -> subst_free x ty l, subst_free x ty r) tl
-            |> solve ((x, ty) :: acc)
-        | (ty, T_Var x)      -> solve acc ((T_Var x, ty) :: tl)
-        | (T_Adj (i, l), T_Adj (j, r)) -> solve acc ((T_Adj (i - j, l), r) :: tl)
-        | (T_Adj (i, l), T_Lit j) -> solve acc ((l, T_Lit (j - i)) :: tl)
-        | (l, T_Adj(i, r)) -> solve acc ((T_Adj(i, r), l) :: tl)
-        | (T_Fun (t1, u1), T_Fun (t2, u2)) -> solve acc ((t1, t2) :: (u1, u2) :: tl)
-        | _ -> None
-    )
-  in fun x -> solve [] (List.map (fun (l, r) -> reduc_ty l, reduc_ty r) x)
-
-let subst_asgn : ty -> asgn -> ty =
-  List.fold_left (fun t (x, r) -> subst_free x r t)
-
-type scheme = (ty, ty) mbinder
-
-let scheme_of_ty =
-  fun ty -> unbox (bind_mvar (Array.of_list (FV.elements (fv_ty ty))) (box_ty ty))
-
-let principle_ty : ty -> cnstr -> scheme option =
-  fun ty cs -> solve_cnstr cs
-            |> Option.map (fun x -> scheme_of_ty (subst_asgn ty x))
-
-module EVar = struct
-  type t = expr var
-  let compare = compare_vars
+module type Contextual = sig
+  type t
+  val fv    : t -> fv_set
+  val subst : t subst -> t -> t
 end
-module Ctx = Map.Make(EVar)
 
-type ctx = scheme Ctx.t
+module Ty = struct
+  type t =
+  | T_Lit of int
+  | T_Var of string
+  | T_Adj of int * t
+  | T_Fun of t * t
 
-let ( let* ) = Option.bind
-
-let rec infer (ctx : ctx) (e : expr): (ty * cnstr) option =
-  match e with
-  | E_Const(C_EmptySet, _) -> Some (T_Var(new_var mk_fvar "∅"), [])
-  | E_Var (x, _) ->
-    let sch = Ctx.find x ctx in
-    Some (snd (unmbind sch), [])
-  | E_Bind(t, body) ->
-    let* (t_ty, t_cnstr) = infer ctx t in
-    let (x, u) = unbind body in
-    let* (u_ty, u_cnstr) = infer (Ctx.add x (scheme_of_ty t_ty) ctx) u in
-    Some (u_ty, t_cnstr @ u_cnstr)
-  | E_Abs (B_Forall, _) | E_Abs (B_Exist, _) -> None
-  | E_Abs (B_Fun, b) ->
-    let (x, body) = unbind b in
-    let arg_ty = T_Var(new_var mk_fvar "$") in
-    let* (body_ty, body_cnstr) = infer (Ctx.add x (scheme_of_ty arg_ty) ctx) body in
-    Some (T_Fun(arg_ty, body_ty), body_cnstr)
-  | E_Abs (B_Compr, b) ->
-    let (x, body) = unbind b in
-    let out_ty = T_Var(new_var mk_fvar "$") in
-    let x_ty = T_Adj(-1, out_ty) in
-    let* body_cnstr = infer_prop (Ctx.add x (scheme_of_ty x_ty) ctx) body in
-    Some (out_ty, body_cnstr)
-  | E_App (t, u) ->
-    let* (t_ty, t_cnstr) = infer ctx t in
-    let* (u_ty, u_cnstr) = infer ctx u in
-    let out_ty = T_Var(new_var mk_fvar "out") in
-    Some (out_ty, (t_ty, T_Fun(u_ty, out_ty)) :: t_cnstr @ u_cnstr)
-  | E_Unary  (_, _) -> None
-  | E_Binary (_, _, _) -> None
-  | E_Hole _ -> failwith "todo"
-and infer_prop (ctx : ctx) (e : expr): cnstr option =
-  match e with
-  | E_Abs (B_Forall, b) | E_Abs (B_Exist, b) ->
-    let (x, body) = unbind b in
-    let arg_ty = T_Var(new_var mk_fvar "$") in
-    infer_prop (Ctx.add x (scheme_of_ty arg_ty) ctx) body
-  | E_Unary  (U_Neg, b) -> infer_prop ctx b
-  | E_Binary (B_And, l, r) | E_Binary (B_Or, l, r) | E_Binary (B_Impl, l, r) ->
-    let* l_cnstr = infer_prop ctx l in
-    let* r_cnstr = infer_prop ctx r in
-    Some(l_cnstr @ r_cnstr)
-  | E_Binary (B_Eq, l, r) ->
-    let* (l_ty, l_cnstr) = infer ctx l in
-    let* (r_ty, r_cnstr) = infer ctx r in
-    Some((l_ty, r_ty) :: l_cnstr @ r_cnstr)
-  | E_Binary (B_In, l, r) ->
-    let* (l_ty, l_cnstr) = infer ctx l in
-    let* (r_ty, r_cnstr) = infer ctx r in
-    Some((T_Adj(-1, l_ty), r_ty) :: l_cnstr @ r_cnstr)
-  | _ -> None
-
-let infer_principle ctx e =
-  let* (ty, cnstr) = infer ctx e in
-  principle_ty ty cnstr
-
-let check =
-  infer_principle Ctx.empty
-
-
-let show_scheme : scheme -> string =
-  let rec show (ctx : ctxt) : ty -> string =
+  let rec show : t -> string =
     function
-    | T_Lit(i) -> string_of_int i
-    | T_Var(x) -> name_of x
-    | T_Adj(i, t) -> "(" ^ show ctx t ^ " + " ^ string_of_int i ^ ")"
-    | T_Fun(l, r) -> show ctx l ^ " → " ^ show ctx r
-  in fun s ->
-    let (v, t, ctx) = unmbind_in empty_ctxt s in
-    (Array.fold_left (fun acc a -> acc ^ " " ^ name_of a) "∀" v) ^ ". " ^ show ctx t
+    | T_Lit(i)    -> string_of_int i
+    | T_Var(x)    -> x
+    | T_Adj(i, t) -> show t ^ "+" ^ string_of_int i
+    | T_Fun(t, u) -> show t ^ " -> " ^ show u
 
-let ast s = Surf_trans01.surf1_of_string s |> Surf_trans12.surf2_of_surf1
-let tc s = ast s |> check |> Option.map show_scheme
+  (* Normalize and change the relative type by 'adj' *)
+  let rec adjust (adj : int) (t : t): t =
+    match t with
+    | T_Lit x -> T_Lit (x + adj)
+    | T_Var _ -> if adj <> 0 then T_Adj(adj, t) else t
+    | T_Adj (i, t) -> adjust (adj + i) t
+    | T_Fun (t, u) -> T_Fun(adjust adj t, adjust adj u)
+
+  (* Normalize *)
+  let reduc : t -> t = adjust 0
+
+  let fv : t -> fv_set =
+    let rec fv (t : t) =
+      match t with
+      | T_Lit _ -> FV.empty
+      | T_Var x -> FV.singleton x
+      | T_Adj (_, t) -> fv t
+      | T_Fun (t, u) -> FV.union (fv t) (fv u)
+    in fv
+
+  let subst : t subst -> t -> t =
+    let rec subst (s : t subst) (t : t) =
+      match t with
+      | T_Lit _ -> t
+      | T_Var x -> Option.value (Subst.find_opt x s) ~default:t
+      | T_Adj (i, t) -> T_Adj (i, subst s t)
+      | T_Fun (t, u) -> T_Fun (subst s t, subst s u)
+   in fun s x -> reduc (subst s x)
+end
+
+let compose_ty_subst : Ty.t subst -> Ty.t subst -> Ty.t subst =
+  fun s1 s2 -> Subst.union (fun _ l _ -> Some l) (Subst.map (Ty.subst s1) s2) s1
+
+module Scheme = struct
+  type t = Scheme of string list * Ty.t
+
+  let fv    : t -> fv_set =
+    fun (Scheme(ls, t)) -> FV.diff (Ty.fv t) (FV.of_list ls)
+
+  let subst : Ty.t subst -> t -> t =
+    fun s (Scheme(ls, t)) -> Scheme(ls, Ty.subst (Subst.filter (fun k _ -> not (List.mem k ls)) s) t)
+
+  let simple : Ty.t -> t =
+    fun t -> Scheme([], t)
+
+  let show : t -> string =
+    fun (Scheme(ls, t)) -> List.fold_right (fun s acc -> acc ^ " " ^ s) ls "forall"
+                         ^ ", " ^ Ty.show t
+end
+
+module Env = struct
+  type t = Scheme.t subst
+
+  let empty : t = Subst.empty
+
+  let fv    : t -> fv_set =
+    fun env -> Subst.fold (fun _ scheme acc -> FV.union (Scheme.fv scheme) acc) env FV.empty
+
+  let subst : Ty.t subst -> t -> t =
+    fun s -> Subst.map (Scheme.subst s)
+
+  let remove : string -> t -> t =
+    Subst.remove
+
+  let show : t -> string =
+    fun t -> Subst.fold (fun k sch acc -> k ^ " : " ^ Scheme.show sch ^ "\n" ^ acc) t ""
+end
+
+module InferState = struct
+  type 'a t = Env.t -> int -> (int * 'a, string (* TODO *)) result
+
+  let run : 'a t -> ('a, string) result =
+    fun m ->
+    match m (Env.empty) 0 with
+    | Ok(_, a) -> Ok(a)
+    | Error(s) -> Error(s)
+
+  let return : 'a -> 'a t =
+    fun a _ i -> Ok(i, a)
+
+  let fail : string -> 'a t =
+    fun s _ _ -> Error(s)
+
+  let ask : Env.t t =
+    fun e i -> Ok(i, e)
+
+  let lookup : string -> Scheme.t t =
+    fun s e i ->
+    match Subst.find_opt s e with
+    | None    -> Error("unbound variable: " ^ s)
+    | Some(s) -> Ok(i, s)
+
+  let local : (Env.t -> Env.t) -> (unit -> 'a t) -> 'a t =
+    fun f m -> fun e -> m () (f e)
+
+  let ( let@ ) = local
+
+  let bind : 'a t -> ('a -> 'b t) -> 'b t =
+    fun m f -> fun e i -> Result.bind (m e i) (fun (i, a) -> f a e i)
+
+  let ( let* ) = bind
+
+  let fresh_var : string -> Ty.t t =
+    fun s _ i -> Ok(i + 1, T_Var(s ^ ":" ^ string_of_int i))
+
+  let instantiate : Scheme.t -> Ty.t t =
+    fun (Scheme(ls, t)) ->
+    let* assignment = List.fold_right (fun str acc -> let* fresh = fresh_var "$" in let* acc = acc in return ((str, fresh) :: acc)) ls (return []) in
+    let  subst      = List.fold_right (fun (k, t) acc -> Subst.add k t acc) assignment (Subst.empty) in
+    return (Ty.subst subst t)
+
+  let generalize : Ty.t -> Scheme.t t =
+    fun t ->
+      let* env = ask in
+      return (Scheme.Scheme(FV.elements (FV.diff (Ty.fv t) (Env.fv env)), t))
+
+end
+
+module ISt = InferState
+
+let occurs : string -> Ty.t -> (Ty.t subst) ISt.t =
+  fun x t ->
+  if Ty.T_Var x = t then
+    ISt.return (Subst.empty)
+  else if FV.mem x (Ty.fv t) then
+    ISt.fail ("occurs fail: " ^ x ^ " ~ " ^ Ty.show t)
+  else
+    ISt.return (Subst.singleton x t)
+
+
+let unify : Ty.t -> Ty.t -> (Ty.t subst) ISt.t =
+  let open ISt in
+  let rec unify (t : Ty.t) (u : Ty.t) =
+    match t, u with
+    | T_Lit i, T_Lit j when i = j -> return Subst.empty
+    | T_Var x, t | t, T_Var x     -> occurs x t
+    | T_Fun(t, u), T_Fun(p, q)    ->
+      let* tp = unify t p in
+      let* uq = unify (Ty.subst tp u) (Ty.subst tp q) in
+      return (compose_ty_subst tp uq)
+    | T_Adj(i, t), T_Adj(j, u)    ->
+      if i < j then
+        unify t (Ty.reduc (T_Adj(j - i, u)))
+      else
+        unify (Ty.reduc (T_Adj(i - j, t))) u
+    | T_Adj(i, t), T_Lit(j)
+    | T_Lit(j),    T_Adj(i, t)    -> unify t (T_Lit(j - i))
+    | _, _ -> fail ("cannot unify: " ^ Ty.show t ^ " ~ " ^ Ty.show u)
+  in fun t u -> unify (Ty.reduc t) (Ty.reduc u)
+
+let infer : ctxt -> expr -> (Ty.t subst * Ty.t) ISt.t =
+  let open ISt in
+
+  let rec infer (g : ctxt) (e : expr) =
+    match e with
+    | E_Const(C_EmptySet, _) ->
+      let* fresh = fresh_var "0" in
+      return (Subst.empty, fresh)
+    | E_Var(x, _)       ->
+      let* sigma = lookup (name_of x) in
+      let* ty    = instantiate sigma  in
+      return (Subst.empty, ty)
+    | E_Bind(t, b)      ->
+      let* (s1, t_ty)   = infer g t       in
+      let  (x, body, g) = unbind_in g b   in
+      let* gen_t_ty     =
+        let@ _ = Env.subst s1 in
+        generalize t_ty
+      in
+      let@ _            = Subst.add (name_of x) gen_t_ty in
+      let@ _            = Env.subst s1                   in
+      let* (s2, b_ty)   = infer g body    in
+      return (compose_ty_subst s1 s2, b_ty)
+    | E_Abs(B_Fun, b)   ->
+      let  (x, body, g) = unbind_in g b         in
+      let* fresh        = fresh_var (name_of x) in
+      let@ _            = Subst.add (name_of x) (Scheme.simple fresh) in
+      let* (s1, b_ty)   = infer g body in
+      return (s1, Ty.T_Fun(Ty.subst s1 fresh, b_ty))
+    | E_Abs(B_Compr, b)   ->
+      let  (x, body, g) = unbind_in g b         in
+      let* fresh        = fresh_var (name_of x) in
+      let@ _            = Subst.add (name_of x) (Scheme.simple fresh) in
+      let* s1           = infer_p g body in
+      return (s1, Ty.subst s1 (Ty.T_Adj(1, fresh)))
+    | E_App(t, u)       ->
+      let* fresh      = fresh_var "a" in
+      let* (s1, t_ty) = infer g t     in
+      let@ _          = Env.subst s1  in
+      let* (s2, u_ty) = infer g u     in
+      let* s3         = unify (Ty.subst s2 t_ty) (Ty.T_Fun(u_ty, fresh)) in
+      return (compose_ty_subst s3 (compose_ty_subst s2 s1), Ty.subst s3 fresh)
+    | E_Hole(_)         ->
+      let* env = ask in print_endline (Env.show env);
+      let* fresh = fresh_var "_" in
+      return (Subst.empty, fresh)
+    | E_Abs(B_Forall, _) | E_Abs(B_Exist, _)
+    | E_Binary(_, _, _) | E_Unary(_, _) -> fail "got prop, expected obj"
+
+  and infer_p (g : ctxt) (e : expr) =
+    match e with
+    | E_Abs(B_Forall, b) | E_Abs(B_Exist, b) ->
+      let (x, body, g) = unbind_in g b in
+      let* fresh       = fresh_var (name_of x) in
+      let@ _           = Subst.add (name_of x) (Scheme.simple fresh) in
+      infer_p g body
+    | E_Binary(B_Eq, p, q) ->
+      let* (s1, p_ty) = infer g p    in
+      let@ _          = Env.subst s1 in
+      let* (s2, q_ty) = infer g q    in
+      let* s3         = unify (Ty.subst s2 p_ty) q_ty in
+      return (compose_ty_subst s3 (compose_ty_subst s2 s1))
+    | E_Binary(B_In, p, q) ->
+      let* (s1, p_ty) = infer g p    in
+      let@ _          = Env.subst s1 in
+      let* (s2, q_ty) = infer g q    in
+      let* s3         = unify (Ty.subst s2 (Ty.T_Adj(1, p_ty))) q_ty in
+      return (compose_ty_subst s3 (compose_ty_subst s2 s1))
+    | E_Binary(B_And, p, q) | E_Binary(B_Or, p, q) ->
+      let* s1 = infer_p g p  in
+      let@ _  = Env.subst s1 in
+      let* s2 = infer_p g q  in
+      return (compose_ty_subst s2 s1)
+    | E_Binary(B_Impl, p, q) ->
+      let* s1 = infer_p g p  in
+      let@ _  = Env.subst s1 in
+      let* s2 = infer_p g q  in
+      return (compose_ty_subst s2 s1)
+    | E_Unary(U_Neg, p) -> infer_p g p
+    | E_Hole(_)         ->
+      let* env = ask in print_endline (Env.show env);
+      return Subst.empty
+    | _ -> fail "got obj, expected prop"
+
+  in infer
+
+let infer_ty : expr -> Ty.t ISt.t =
+  fun e ->
+  let open ISt in
+  let* (s, ty) = infer empty_ctxt e in
+  return (Ty.subst s ty)
+
+let check_ty : expr -> (Scheme.t, string) result =
+  fun e -> ISt.run (ISt.bind (infer_ty e) ISt.generalize)
+

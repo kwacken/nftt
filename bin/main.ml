@@ -24,7 +24,10 @@ let _ =
       None
   in
   let p = Surf_trans01.surf1_of_string input in
-  let _ = print_endline (Surf1.show_prog p) in
   let q = Surf_trans12.surf2_of_surf1 p in
-  let _ = print_endline (Surf2.show_expr q) in
+  let r = q |> Surf_tc2.check_ty |> Result.map Surf_tc2.Scheme.show in
+  let _ = match r with
+    | Ok(s) -> print_endline s
+    | Error(s) -> print_endline ("Error: " ^ s)
+  in
   None
