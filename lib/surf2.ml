@@ -70,3 +70,15 @@ let show_expr : expr -> string =
     | E_Binary(o, t, u) -> (show ctx t) ^ " " ^ (show_b_op o) ^ " " ^ (show ctx u)
     | E_Hole(_)         -> "_"
   in fun e -> show (free_vars (box_expr e)) e
+
+
+module Var = struct
+  type t = expr var
+  let compare = compare_vars
+end
+
+module VarMap = Map.Make(Var)
+module VarSet = Set.Make(Var)
+
+type 'a var_map = 'a VarMap.t
+type var_set = VarSet.t
