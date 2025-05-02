@@ -25,31 +25,28 @@
 %nonassoc NEG
 
 %{
-    open Surf
     open Surf1
-
-    let expand_args b =
-      List.fold_right (fun x acc -> E_Abs(b, x, acc))
 %}
 
 
-%start <Surf1.prog> prog
+%start <Location.loc prog> prog
 
 %%
 
-prog:
-  | ls = toplevel+ EOF { List.(fold_right (fun (x, e) acc -> E_Bind(x, e, acc)) ls (E_Var(fst (hd (List.rev ls))))) }
-
 %inline var:
-  | v=VAR { (v, $loc) }
+  | v=VAR { (Location.loc $loc, v) }
+
+
+prog:
+  | ls = toplevel+ EOF { prog_of_list ls Location.default }
 
 toplevel:
-  | LET; name=var; args=var*; EQ; v=expr { (name, expand_args B_Fun args v) }
+  | LET; name=var; args=var*; EQ; e=expr { (name, mabs (Surf.Q_Fun) args e (Location.loc $loc)) }
 
-%inline binder:
-  | FUN    { B_Fun    }
-  | FORALL { B_Forall }
-  | EXIST  { B_Exist  }
+%inline abstract:
+  | FUN    { Surf.Q_Fun    }
+  | FORALL { Surf.Q_Forall }
+  | EXIST  { Surf.Q_Exist  }
 
 (*
 pat:
@@ -57,33 +54,33 @@ pat:
 *)
 
 expr:
-  | LET; name=var; args=var*; EQ; v=expr; FOR; body=expr { E_Bind(name, expand_args B_Fun args v, body) }
-  | b=binder; args=var+; PERIOD; body=expr               { expand_args b args body }
+  | LET; name=var; args=var*; EQ; e=expr; FOR; body=expr { bind name (mabs (Surf.Q_Fun) args e (Location.loc ($loc(e)))) body (Location.loc $loc) }
+  | b=abstract; args=var+; PERIOD; body=expr             { mabs b args body (Location.loc $loc) }
   | e=expr2                                              { e }
 
 %inline unary:
-  | NEG { U_Neg }
+  | NEG { Surf.U_Neg }
 
 %inline binary_prop:
-  | AND  { B_And  }
-  | OR   { B_Or   }
-  | IMPL { B_Impl }
-  | EQ   { B_Eq   }
-  | IN   { B_In   }
+  | AND  { Surf.B_And  }
+  | OR   { Surf.B_Or   }
+  | IMPL { Surf.B_Impl }
+  | EQ   { Surf.B_Eq   }
+  | IN   { Surf.B_In   }
 
 expr2:
-  | op=unary; e=expr2;            { E_Unary(op, e) }
-  | e1=expr2; NEQ; e2=expr2 { E_Unary(U_Neg, E_Binary(B_Eq, e1, e2)) }
-  | e1=expr2; NIN; e2=expr2 { E_Unary(U_Neg, E_Binary(B_In, e1, e2)) }
-  | e1=expr2; op=binary_prop; e2=expr2 { E_Binary(op, e1, e2) }
-  | es=expr3+ { List.(fold_left (fun acc x -> E_App(acc, x)) (hd es) (tl es)) }
+  | op=unary; e=expr2;                 { unary op e (Location.loc $loc) }
+  | e1=expr2; NEQ; e2=expr2            { unary U_Neg (binary (Surf.B_Eq) e1 e2 (Location.loc $loc)) (Location.loc $loc) }
+  | e1=expr2; NIN; e2=expr2            { unary U_Neg (binary (Surf.B_In) e1 e2 (Location.loc $loc)) (Location.loc $loc) }
+  | e1=expr2; op=binary_prop; e2=expr2 { binary op e1 e2 (Location.loc $loc) }
+  | es=expr3+                          { mapp (List.hd es) (List.tl es) (Location.loc $loc)  }
 
 %inline const:
-  | EMPTY { C_EmptySet }
+  | EMPTY { Surf.C_EmptySet }
 
 expr3:
-  | c=const { E_Const(c, $loc) }
-  | v=var   { E_Var(v) }
-  | HOLE    { E_Hole($loc) }
-  | LCURL; p=var; PIPE; phi=expr; RCURL { E_Abs(B_Compr, p, phi) }
+  | c=const { const c (Location.loc $loc) }
+  | v=VAR   { var v (Location.loc $loc) }
+  | HOLE    { hole (Location.loc $loc) }
+  | LCURL; p=var; PIPE; phi=expr; RCURL { abs (Surf.Q_Compr) p phi (Location.loc $loc) }
   | LPAREN; e=expr; RPAREN { e }

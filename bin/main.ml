@@ -1,33 +1,40 @@
 open Nftt
 
-let read_file filename =
-  let chan = open_in filename in
-  let rec go acc =
-    match input_line chan with
-    | exception End_of_file -> acc
-    | line -> go (acc ^ "\n" ^ line)
-  in go ""
+let usage_msg =
+  Sys.executable_name ^ "[--verbose] [--repl] <file> [-o <output>]"
+
+let verbose     = ref false
+let interactive = ref false
+let input_file  = ref ""
+let output_file = ref ""
+
+let arg_spec =
+  [ ("--verbose", Arg.Set verbose, "Output pass information")
+  ; ("--repl", Arg.Set interactive, "REPL mode")
+  ; ("-o", Arg.Set_string output_file, "Output file")
+  ]
 
 let _ =
-  let (let*) = Option.bind in
-  let* input =
-    if Array.length Sys.argv > 1
-    then
-      let filename = Sys.argv.(1) in
-      match read_file filename with
-      | input -> Some input
-      | exception _ ->
-         let _ = print_endline ("error: could not read \'" ^ filename ^ "\'") in
-         None
-    else
-      let _ = print_endline "error: no file given" in
+  Arg.parse arg_spec (fun s -> input_file := s) usage_msg;
+  if !interactive then
+    Repl.main ()
+  else if !input_file = "" then
+    prerr_endline "no input file provided"
+  else
+  let input =
+      match open_in !input_file with
+      | input       -> input
+      | exception _ -> prerr_endline ("error: could not read \'" ^ !input_file ^ "\'"); exit 1
+  in
+  let output =
+    if !output_file = "" then
       None
+    else
+      match open_out !output_file with
+      | output      -> Some output
+      | exception _ -> prerr_endline ("error: could not open \'" ^ !output_file ^ "\'"); None
   in
-  let p = Surf_trans01.surf1_of_string input in
-  let q = Surf_trans12.surf2_of_surf1 p in
-  let r = q |> Surf_tc2.check_ty |> Result.map Surf_tc2.Scheme.show in
-  let _ = match r with
-    | Ok(s) -> print_endline s
-    | Error(s) -> print_endline ("Error: " ^ s)
-  in
-  None
+
+  let p = Surf_trans01.surf1_of_channel ~name:!input_file input in
+  Printf.fprintf (Option.value output ~default:stdout) "%s\n" (Surf1.show_expr (Location.pp_loc) p);
+  ()

@@ -1,84 +1,83 @@
-open Location
 open Bindlib
 open Surf
 
-type expr =
-  | E_Const  of const * loc
-  | E_Var    of expr var * loc
-  | E_Bind   of expr  * (expr, expr) binder
-  | E_Abs    of quant * (expr, expr) binder
-  | E_App    of expr  * expr
-  | E_Unary  of u_op  * expr
-  | E_Binary of b_op  * expr * expr
-  | E_Hole   of loc
+type 'a expr =
+  | E_Const  of 'a * const
+  | E_Var    of 'a * 'a expr var
+  | E_Bind   of 'a * 'a expr  * ('a expr, 'a expr) binder
+  | E_Abs    of 'a * quant * ('a expr, 'a expr) binder
+  | E_App    of 'a * 'a expr  * 'a expr
+  | E_Unary  of 'a * u_op  * 'a expr
+  | E_Binary of 'a * b_op  * 'a expr * 'a expr
+  | E_Hole   of 'a
 
-let const : const -> loc -> expr box =
-  fun c l -> box (E_Const(c, l))
+let const : const -> 'a -> 'a expr box =
+  fun c l -> box (E_Const(l, c))
 
-let hole : loc -> expr box =
+let hole : 'a -> 'a expr box =
   fun l -> box (E_Hole(l))
 
-let mk_fvar : loc -> expr var -> expr =
-  fun l x -> E_Var(x, l)
+let mk_fvar : 'a expr var -> 'a -> 'a expr =
+  fun x l -> E_Var(l, x)
 
-let var : expr var -> expr box =
+let var : 'a expr var -> 'a expr box =
   box_var
 
-let bind_raw : expr box -> (expr, expr) binder box -> expr box =
-  box_apply2 (fun e b -> E_Bind(e, b))
+let bind_raw : 'a expr box -> ('a expr, 'a expr) binder box -> 'a -> 'a expr box =
+  fun e b a -> box_apply2 (fun e b -> E_Bind(a, e, b)) e b
 
-let bind : expr box -> expr var -> expr box -> expr box =
+let bind : 'a expr box -> 'a expr var -> 'a expr box -> 'a -> 'a expr box =
   fun e x t -> bind_raw e (bind_var x t)
 
-let abs_raw : quant -> (expr, expr) binder box -> expr box =
-  fun q -> box_apply (fun b -> E_Abs(q, b))
+let abs_raw : quant -> ('a expr, 'a expr) binder box -> 'a -> 'a expr box =
+  fun q b a -> box_apply (fun b -> E_Abs(a, q, b)) b
 
-let abs : quant -> expr var -> expr box -> expr box =
+let abs : quant -> 'a expr var -> 'a expr box -> 'a -> 'a expr box =
   fun q x t -> abs_raw q (bind_var x t)
 
-let app : expr box -> expr box -> expr box =
-  box_apply2 (fun t u -> E_App(t, u))
+let app : 'a expr box -> 'a expr box -> 'a -> 'a expr box =
+  fun t u a -> box_apply2 (fun t u -> E_App(a, t, u)) t u
 
-let unary : u_op -> expr box -> expr box =
-  fun o -> box_apply (fun t -> E_Unary(o, t))
+let unary : u_op -> 'a expr box -> 'a -> 'a expr box =
+  fun o t a -> box_apply (fun t -> E_Unary(a, o, t)) t
 
-let binary : b_op -> expr box -> expr box -> expr box =
-  fun o -> box_apply2 (fun t u -> E_Binary(o, t, u))
+let binary : b_op -> 'a expr box -> 'a expr box -> 'a -> 'a expr box =
+  fun o t u a -> box_apply2 (fun t u -> E_Binary(a, o, t, u)) t u
 
-let rec box_expr : expr -> expr box =
+let rec box_expr : 'a expr -> 'a expr box =
   function
-  | E_Const(c, l) -> const c l
-  | E_Var(x, _)   -> var x
-  | E_Bind(e, b)  -> bind_raw (box_expr e) (box_binder box_expr b)
-  | E_Abs(q, b)   -> abs_raw q (box_binder box_expr b)
-  | E_App(t, u)   -> app (box_expr t) (box_expr u)
-  | E_Unary(o, e) -> unary o (box_expr e)
-  | E_Binary(o, t, u) -> binary o (box_expr t) (box_expr u)
+  | E_Const(l, c) -> const c l
+  | E_Var(_, x)   -> var x
+  | E_Bind(a, e, b)  -> bind_raw (box_expr e) (box_binder box_expr b) a
+  | E_Abs(a, q, b)   -> abs_raw q (box_binder box_expr b) a
+  | E_App(a, t, u)   -> app (box_expr t) (box_expr u) a
+  | E_Unary(a, o, e) -> unary o (box_expr e) a
+  | E_Binary(a, o, t, u) -> binary o (box_expr t) (box_expr u) a
   | E_Hole(l) -> hole l
 
-let show_expr : expr -> string =
-  let rec show (ctx : ctxt) : expr -> string =
+let show_expr : 'a expr -> string =
+  let rec show (ctx : ctxt) : 'a expr -> string =
     function
-    | E_Const(c, _) -> show_const c
-    | E_Var(x, _)   -> name_of x
-    | E_Bind(e, b)  -> let (x, t, ctx') = unbind_in ctx b in
+    | E_Const(_, c) -> show_const c
+    | E_Var(_, x)   -> name_of x
+    | E_Bind(_, e, b)  -> let (x, t, ctx') = unbind_in ctx b in
                        "let " ^ name_of x ^ " = " ^ show ctx e ^ ".\n" ^ show ctx' t
-    | E_Abs(q, b)   -> let (x, t, ctx') = unbind_in ctx b in
+    | E_Abs(_, q, b)   -> let (x, t, ctx') = unbind_in ctx b in
                        show_quant q ^ " " ^ name_of x ^ ". " ^ show ctx' t
-    | E_App(t, u)   -> "(" ^ show ctx t ^ ") " ^ show ctx u
-    | E_Unary(o, e) -> (show_u_op o) ^ " " ^ show ctx e
-    | E_Binary(o, t, u) -> (show ctx t) ^ " " ^ (show_b_op o) ^ " " ^ (show ctx u)
+    | E_App(_, t, u)   -> "(" ^ show ctx t ^ ") " ^ show ctx u
+    | E_Unary(_, o, e) -> (show_u_op o) ^ " " ^ show ctx e
+    | E_Binary(_, o, t, u) -> (show ctx t) ^ " " ^ (show_b_op o) ^ " " ^ (show ctx u)
     | E_Hole(_)         -> "_"
   in fun e -> show (free_vars (box_expr e)) e
 
 
-module Var = struct
-  type t = expr var
-  let compare = compare_vars
-end
+(* module Var = struct *)
+(*   type t = expr var *)
+(*   let compare = compare_vars *)
+(* end *)
 
-module VarMap = Map.Make(Var)
-module VarSet = Set.Make(Var)
+(* module VarMap = Map.Make(Var) *)
+(* module VarSet = Set.Make(Var) *)
 
-type 'a var_map = 'a VarMap.t
-type var_set = VarSet.t
+(* type 'a var_map = 'a VarMap.t *)
+(* type var_set = VarSet.t *)

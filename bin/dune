@@ -1,4 +1,4 @@
 (executable
  (public_name nftt)
  (name main)
- (libraries nftt))
+ (libraries nftt lambda-term))

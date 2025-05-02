@@ -1,15 +1,14 @@
-open Location
+type 'a id = 'a * string
+[@@deriving show { with_path = false }]
 
-type id = string * loc
-[@@deriving show]
 type u_op = U_Neg
-[@@deriving show]
+[@@deriving show { with_path = false }]
 
 type b_op = B_Eq | B_In | B_And | B_Or | B_Impl
-[@@deriving show]
+[@@deriving show { with_path = false }]
 
 type const = C_EmptySet
-[@@deriving show]
+[@@deriving show { with_path = false }]
 
-type quant = B_Fun | B_Compr | B_Forall | B_Exist
-[@@deriving show]
+type quant = Q_Fun | Q_Compr | Q_Forall | Q_Exist
+[@@deriving show { with_path = false }]

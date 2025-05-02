@@ -1,7 +1,5 @@
-
 module I = Parser.MenhirInterpreter
 module S = MenhirLib.General
-
 
 let state checkpoint : int =
   match Lazy.force (I.stack checkpoint) with
@@ -10,10 +8,10 @@ let state checkpoint : int =
 
 let handle_syntax_error lexbuf _ =
   let message = "" in
-  Format.fprintf Format.err_formatter "%s %a\n%!" message Location.pp_pos
-    (fst @@ Sedlexing.lexing_positions lexbuf)
+  Format.fprintf Format.err_formatter "%s %a\n%!" message Location.pp_loc
+    (Location.loc @@ Sedlexing.lexing_positions lexbuf)
 
-let rec loop next_token lexbuf (checkpoint : Surf1.prog I.checkpoint) : Surf1.prog =
+let rec loop next_token lexbuf (checkpoint : Location.loc Surf1.prog I.checkpoint) : Location.loc Surf1.prog =
   match checkpoint with
   | I.InputNeeded _env ->
       let token = next_token () in
@@ -31,9 +29,15 @@ let process lexbuf =
   try
     loop lexer lexbuf (Parser.Incremental.prog (fst @@ Sedlexing.lexing_positions lexbuf))
   with Lexer.LexError (pos, msg) ->
-    Format.fprintf Format.err_formatter "lexing error : %s at %a%!" msg Location.pp_pos pos;
+    Format.fprintf Format.err_formatter "lexing error : %s at %a%!" msg Location.pp_loc (Location.loc_of_position pos);
     exit 1
 
-let surf1_of_string string =
-  let lexbuf = Sedlexing.Utf8.from_string string in
+let surf1_of_lexbuf ?(name="") lexbuf =
+  Sedlexing.set_filename lexbuf name;
   process lexbuf
+
+let surf1_of_channel ?(name="") ch =
+  surf1_of_lexbuf ~name:name (Sedlexing.Utf8.from_channel ch)
+
+let surf1_of_string ?(name="") str =
+  surf1_of_lexbuf ~name:name (Sedlexing.Utf8.from_string str)
