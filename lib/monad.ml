@@ -113,6 +113,9 @@ module ErrorT (E : Type) (M : Monad) = struct
   type e = E.t
   type 'a t = ('a, E.t) result M.t
 
+  let lift : 'a M.t -> 'a t =
+    fun m -> let* a = m in M.return (Ok(a))
+
   let run : 'a t -> ('a, E.t) result M.t =
     fun x -> x
 

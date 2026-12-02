@@ -1,10 +1,6 @@
 open Bindlib
 
-module type Type = sig
-  type t
-end
-
-module Tc (A : Type) = struct
+module Tc (A : Common.Showable) = struct
   type meta = A.t
   type expr = meta Surf2.expr
 
@@ -121,9 +117,14 @@ module Tc (A : Type) = struct
     let show_in (ctx : ctxt) : t -> string =
       fun (Scheme(sch)) ->
       let (vars, ty, ctx) = unmbind_in ctx sch in
-      "forall" ^ Array.fold_left (fun acc v -> " " ^ name_of v ^ acc) (", " ^ Ty.show_in ctx ty) vars
+      if Array.length vars = 0 then Ty.show_in ctx ty else
+        "forall"
+        ^ Array.fold_right (fun v acc -> " " ^ name_of v ^ acc) vars ""
+        ^ ", " ^ Ty.show_in ctx ty
 
-    let show : t -> string = show_in empty_ctxt
+    (* Reserve the names of free type variables before naming bound ones *)
+    let show : t -> string =
+      fun sch -> show_in (free_vars (box sch)) sch
 
     let subst : Ty.t Ty.var_map -> t -> t =
       fun s (Scheme(sch)) ->
@@ -135,6 +136,17 @@ module Tc (A : Type) = struct
       fun t -> unbox (scheme (Array.of_list []) (Ty.box t))
   end
 
+  (* Substitutions; 'compose s1 s2' applies s2, then s1 *)
+  module Subst : Monad.Monoid with type t = Ty.t Ty.var_map = struct
+    type t = Ty.t Ty.var_map
+
+    let default = Ty.VarMap.empty
+    let compose = fun s1 s2 ->
+      Ty.VarMap.union (fun _ l _ -> Some l) (Ty.VarMap.map (Ty.subst s1) s2) s1
+  end
+
+  type ssubst = Subst.t
+
   module TEnv = Map.Make(
     struct
       type t = expr var
@@ -143,187 +155,201 @@ module Tc (A : Type) = struct
 
   type tenv = Scheme.t TEnv.t
 
-(* module Env = struct *)
-(*   type t = Scheme.t var_map * ctxt *)
+  let fv_env : tenv -> Ty.var_set =
+    fun env -> TEnv.fold
+        (fun _ sch acc -> Ty.VarSet.union (Scheme.fv sch) acc)
+        env
+        Ty.VarSet.empty
 
-(*   let empty = VarMap.empty, empty_ctxt *)
+  let subst_env : ssubst -> tenv -> tenv =
+    fun s -> TEnv.map (Scheme.subst s)
 
-(*   let lookup : expr var -> t -> Scheme.t option = *)
-(*     fun v (s, _) -> VarMap.find_opt v s *)
+  (* In binding order (compare_vars sorts newest first), which for
+     top-level definitions is file order *)
+  let show_env : tenv -> string =
+    fun env -> TEnv.fold
+        (fun x sch acc -> "  " ^ name_of x ^ " : " ^ Scheme.show sch ^ "\n" ^ acc)
+        env ""
 
-(*   let fv : t -> Ty.var_set = *)
-(*      fun env -> VarMap.fold *)
-(*          (fun _ scheme acc -> Ty.VarSet.union (Scheme.fv scheme) acc) *)
-(*          (fst env) *)
-(*          Ty.VarSet.empty *)
-
-(*   let show : t -> string = *)
-(*      fun env -> VarMap.fold *)
-(*          (fun x scheme acc -> name_of x ^ " : " ^ (Scheme.show_in (snd env) scheme) ^ "\n" ^ acc) *)
-(*          (fst env) "" *)
-
-(*   let subst : Ty.t Ty.var_map -> t -> t = *)
-(*     fun s (env, g) -> *)
-(*     (VarMap.map (fun sch -> Scheme.subst s sch) env, g) *)
-(* end *)
+  type sort = Obj | Prop
 
   type error =
-    | Unif      of Ty.t * Ty.t
-    | Occurs    of Ty.t var * Ty.t
+    | Unbound of meta * expr var
+    | Unif    of meta * Ty.t * Ty.t
+    | Occurs  of meta * Ty.t var * Ty.t
+    | Sort    of meta * sort
+
+  let show_sort : sort -> string =
+    function
+    | Obj  -> "an object"
+    | Prop -> "a proposition"
+
+  let show_error : error -> string =
+    function
+    | Unbound(a, x)   -> A.show a ^ ": unbound variable " ^ name_of x
+    | Unif(a, t, u)   -> A.show a ^ ": cannot unify " ^ Ty.show t ^ " ~ " ^ Ty.show u
+    | Occurs(a, x, t) -> A.show a ^ ": occurs check: " ^ name_of x ^ " in " ^ Ty.show t
+    | Sort(a, s)      -> A.show a ^ ": expected " ^ show_sort s
 
   module TcLogM = Monad.WriteT(struct type t = string let default = "" let compose = (^) end)(Monad.IdM)
   module TcErrM = Monad.ErrorT(struct type t = error end)(TcLogM)
   module TcM    = Monad.StateT(struct type t = tenv * ctxt end)(TcErrM)
-  module TVarS  = Ty.VarSet
-  module TCtx   = Ty.VarMap
 
   open TcM
   open Monad.MakeSyntax(TcM)
 
-  let fv : tenv -> Ty.var_set =
-     fun env -> TEnv.fold
-         (fun _ scheme acc -> TVarS.union (Scheme.fv scheme) acc)
-         env
-         TVarS.empty
-
   type 'a tc = 'a TcM.t
 
-  let instantiate : Scheme.t -> Ty.t tc =
-    fun (Scheme(scheme)) ->
+  let throw : error -> 'a tc =
+    fun e -> lift (TcErrM.fail e)
+
+  let tell : string -> unit tc =
+    fun s -> lift (TcErrM.lift (TcLogM.tell s))
+
+  (* Run m under a modified environment, then restore it *)
+  let with_env : (tenv -> tenv) -> 'a tc -> 'a tc =
+    fun f m ->
+    let* (env, ctx) = get in
+    let* ()         = set (f env, ctx) in
+    let* a          = m in
+    let* (_, ctx)   = get in
+    let* ()         = set (env, ctx) in
+    return a
+
+  let unbind_tc : (expr, expr) binder -> (expr var * expr) tc =
+    fun b ->
     let* (env, ctx)   = get in
-    let  (_, ty, ctx) = unmbind_in ctx scheme in
-    let* _            = set (env, ctx) in
+    let  (x, e, ctx)  = unbind_in ctx b in
+    let* ()           = set (env, ctx) in
+    return (x, e)
+
+  let lookup : meta -> expr var -> Scheme.t tc =
+    fun a x ->
+    let* (env, _) = get in
+    match TEnv.find_opt x env with
+    | Some(sch) -> return sch
+    | None      -> throw (Unbound(a, x))
+
+  let report_hole : meta -> unit tc =
+    fun a ->
+    let* (env, _) = get in
+    tell ("hole at " ^ A.show a ^ ":\n" ^ show_env env)
+
+  let instantiate : Scheme.t -> Ty.t tc =
+    fun (Scheme(sch)) ->
+    let* (env, ctx)   = get in
+    let  (_, ty, ctx) = unmbind_in ctx sch in
+    let* ()           = set (env, ctx) in
     return ty
 
-  let generalize : Ty.t -> Scheme.t t =
+  let generalize : Ty.t -> Scheme.t tc =
     fun t ->
-      let* (env, _) = get in
-      let z = TVarS.elements (TVarS.diff (Ty.fv t) (fv env)) in
-      return (unbox (Scheme.scheme (Array.of_list z) (Ty.box t)))
+    let* (env, _) = get in
+    let z = Ty.VarSet.elements (Ty.VarSet.diff (Ty.fv t) (fv_env env)) in
+    return (unbox (Scheme.scheme (Array.of_list z) (Ty.box t)))
 
-
-  module Subst : Monad.Monoid with type t = Ty.t Ty.var_map = struct
-    type t = Ty.t Ty.var_map
-
-    let default = TCtx.empty
-    let compose = fun s1 s2 -> TCtx.union (fun _ l _ -> Some l) (TCtx.map (Ty.subst s1) s2) s1
-  end
-
-  type ssubst = Subst.t
-  open Subst
-
-  let occurs : Ty.t var -> Ty.t -> ssubst tc =
-    fun x t ->
+  let occurs : meta -> Ty.t var -> Ty.t -> ssubst tc =
+    fun a x t ->
     match t with
-    | Ty.T_Var y when compare_vars x y = 0  -> return default
-    | _          when TVarS.mem x (Ty.fv t) ->
-      let* (_, _) = get in
-      lift @@ TcErrM.fail (Occurs(x, t)) (* ("occurs fail: " ^ name_of x ^ " ~ " ^ show_in env t) *)
-    | _                                     -> return (TCtx.singleton x t)
+    | Ty.T_Var y when compare_vars x y = 0  -> return Subst.default
+    | _          when Ty.VarSet.mem x (Ty.fv t) -> throw (Occurs(a, x, t))
+    | _                                     -> return (Ty.VarMap.singleton x t)
 
-
-let unify : Ty.t -> Ty.t -> ssubst tc =
-
-  let rec unify (t : Ty.t) (u : Ty.t) =
-    match t, u with
-    | T_Lit i, T_Lit j when i = j -> return default
-    | T_Var x, t | t, T_Var x     -> occurs x t
-    | T_Fun(t, u), T_Fun(p, q)    ->
-      let* tp = unify t p in
-      let* uq = unify (Ty.subst tp u) (Ty.subst tp q) in
-      return (compose tp uq)
-    | T_Adj(i, t), T_Adj(j, u)    ->
-      if i < j then
-        unify t (Ty.reduc (T_Adj(j - i, u)))
-      else
-        unify (Ty.reduc (T_Adj(i - j, t))) u
-    | T_Adj(i, t), T_Lit(j)
-    | T_Lit(j),    T_Adj(i, t)    -> unify t (T_Lit(j - i))
-    | _, _ -> lift @@ TcErrM.fail (Unif(t, u))
-  in fun t u -> unify (Ty.reduc t) (Ty.reduc u)
-
-let infer : expr -> (ssubst * Ty.t) tc =
-  let open Ty in
+  let unify : meta -> Ty.t -> Ty.t -> ssubst tc =
+    fun a ->
+    let rec unify (t : Ty.t) (u : Ty.t) =
+      match t, u with
+      | T_Lit i, T_Lit j when i = j -> return Subst.default
+      | T_Var x, t | t, T_Var x     -> occurs a x t
+      | T_Fun(t, u), T_Fun(p, q)    ->
+        let* tp = unify t p in
+        let* uq = unify (Ty.subst tp u) (Ty.subst tp q) in
+        return (Subst.compose uq tp)
+      | T_Adj(i, t), T_Adj(j, u)    ->
+        if i < j then
+          unify t (Ty.reduc (T_Adj(j - i, u)))
+        else
+          unify (Ty.reduc (T_Adj(i - j, t))) u
+      | T_Adj(i, t), T_Lit(j)
+      | T_Lit(j),    T_Adj(i, t)    -> unify t (T_Lit(j - i))
+      | _, _ -> throw (Unif(a, t, u))
+    in fun t u -> unify (Ty.reduc t) (Ty.reduc u)
 
   let rec infer : expr -> (ssubst * Ty.t) tc =
     function
     | E_Const(_, Surf.C_EmptySet) ->
-      let fresh = fresh_var "0" in
-      return (default, fresh)
-    | E_Var(_, x)       ->
-      let* sigma = lookup x in
-      let* ty    = instantiate sigma  in
-      return (default, ty)
-    | E_Bind(_, t, b)      ->
-      let* (s1, t_ty)   = infer t       in
-      let  (x, body, g) = unbind_in g b   in
-      let* gen_t_ty     = local (Env.subst s1) (generalize t_ty) in
-      let* (s2, b_ty)   = local (
-          fun (e, g) -> (Env.subst s1 (Surf2.VarMap.add x gen_t_ty e, g))
-        ) (infer body)    in
-      return (compose s1 s2, b_ty)
-    | E_Abs(B_Fun, b)   ->
-      let  (x, body, g) = unbind_in g b         in
-      let  fresh        = fresh_var (name_of x) in
-      let* (s1, b_ty)   = local (
-          fun (e, g) -> Surf2.VarMap.add x (Scheme.simple fresh) e, g
-        ) (infer body) in
+      return (Subst.default, Ty.fresh_var "0")
+    | E_Var(a, x) ->
+      let* sch = lookup a x in
+      let* ty  = instantiate sch in
+      return (Subst.default, ty)
+    | E_Bind(_, t, b) ->
+      let* (s1, t_ty) = infer t in
+      let* (x, body)  = unbind_tc b in
+      let* gen_t_ty   = with_env (subst_env s1) (generalize t_ty) in
+      let* (s2, b_ty) = with_env
+          (fun env -> subst_env s1 (TEnv.add x gen_t_ty env))
+          (infer body) in
+      return (Subst.compose s2 s1, b_ty)
+    | E_Abs(_, Surf.Q_Fun, b) ->
+      let* (x, body)  = unbind_tc b in
+      let  fresh      = Ty.fresh_var (name_of x) in
+      let* (s1, b_ty) = with_env (TEnv.add x (Scheme.simple fresh)) (infer body) in
       return (s1, Ty.T_Fun(Ty.subst s1 fresh, b_ty))
-    | E_Abs(B_Compr, b)   ->
-      let  (x, body, g) = unbind_in g b         in
-      let  fresh        = fresh_var (name_of x) in
-      let* s1           = local (
-          fun (e, g) -> Surf2.VarMap.add x (Scheme.simple fresh) e, g
-        ) (infer_p g body) in
+    | E_Abs(_, Surf.Q_Compr, b) ->
+      let* (x, body) = unbind_tc b in
+      let  fresh     = Ty.fresh_var (name_of x) in
+      let* s1        = with_env (TEnv.add x (Scheme.simple fresh)) (infer_p body) in
       return (s1, Ty.subst s1 (Ty.T_Adj(1, fresh)))
-    | E_App(t, u)       ->
-      let  fresh      = fresh_var "a" in
-      let* (s1, t_ty) = infer t     in
-      let* (s2, u_ty) = local (Env.subst s1) (infer u) in
-      let* s3         = unify (Ty.subst s2 t_ty) (Ty.T_Fun(u_ty, fresh)) in
-      return (compose s3 (compose s2 s1), Ty.subst s3 fresh)
-    | E_Hole(_)         ->
-      let* env = get in print_endline (Env.show env);
-      let fresh = fresh_var "_" in
-      return (VarMap.empty, fresh)
-    | E_Abs(B_Forall, _) | E_Abs(B_Exist, _)
-    | E_Binary(_, _, _) | E_Unary(_, _) -> fail "got prop, expected obj"
+    | E_App(a, t, u) ->
+      let  fresh      = Ty.fresh_var "a" in
+      let* (s1, t_ty) = infer t in
+      let* (s2, u_ty) = with_env (subst_env s1) (infer u) in
+      let* s3         = unify a (Ty.subst s2 t_ty) (Ty.T_Fun(u_ty, fresh)) in
+      return (Subst.compose s3 (Subst.compose s2 s1), Ty.subst s3 fresh)
+    | E_Hole(a) ->
+      let* () = report_hole a in
+      return (Subst.default, Ty.fresh_var "_")
+    | E_Abs(a, (Surf.Q_Forall | Surf.Q_Exist), _)
+    | E_Binary(a, _, _, _)
+    | E_Unary(a, _, _) -> throw (Sort(a, Obj))
 
   and infer_p : expr -> ssubst tc =
     function
-    | E_Abs(B_Forall, b) | E_Abs(B_Exist, b) ->
-      let (x, body, g) = unbind_in g b in
-      let  fresh       = fresh_var (name_of x) in
-      local (fun (e, g) -> Surf2.VarMap.add x (Scheme.simple fresh) e, g)
-        (infer_p g body)
-    | E_Binary(B_Eq, p, q) ->
-      let* (s1, p_ty) = infer p    in
-      let* (s2, q_ty) = local (Env.subst s1) (infer q) in
-      let* s3         = unify (Ty.subst s2 p_ty) q_ty in
-      return (compose s3 (compose s2 s1))
-    | E_Binary(B_In, p, q) ->
-      let* (s1, p_ty) = infer p    in
-      let* (s2, q_ty) = local (Env.subst s1) (infer q)    in
-      let* s3         = unify (Ty.subst s2 (Ty.T_Adj(1, p_ty))) q_ty in
-      return (compose s3 (compose s2 s1))
-    | E_Binary(B_And, p, q) | E_Binary(B_Or, p, q) | E_Binary(B_Impl, p, q) ->
-      let* s1 = infer_p g p  in
-      let* s2 = local (Env.subst s1) (infer_p g q) in
-      return (compose s2 s1)
-    | E_Unary(U_Neg, p) -> infer_p g p
-    | E_Hole(_)         ->
-      let* env = get in print_endline (Env.show env);
-      return VarMap.empty
-    | _ -> fail "got obj, expected prop"
+    | E_Abs(_, (Surf.Q_Forall | Surf.Q_Exist), b) ->
+      let* (x, body) = unbind_tc b in
+      let  fresh     = Ty.fresh_var (name_of x) in
+      with_env (TEnv.add x (Scheme.simple fresh)) (infer_p body)
+    | E_Binary(a, Surf.B_Eq, p, q) ->
+      let* (s1, p_ty) = infer p in
+      let* (s2, q_ty) = with_env (subst_env s1) (infer q) in
+      let* s3         = unify a (Ty.subst s2 p_ty) q_ty in
+      return (Subst.compose s3 (Subst.compose s2 s1))
+    | E_Binary(a, Surf.B_In, p, q) ->
+      let* (s1, p_ty) = infer p in
+      let* (s2, q_ty) = with_env (subst_env s1) (infer q) in
+      let* s3         = unify a (Ty.subst s2 (Ty.T_Adj(1, p_ty))) q_ty in
+      return (Subst.compose s3 (Subst.compose s2 s1))
+    | E_Binary(_, (Surf.B_And | Surf.B_Or | Surf.B_Impl), p, q) ->
+      let* s1 = infer_p p in
+      let* s2 = with_env (subst_env s1) (infer_p q) in
+      return (Subst.compose s2 s1)
+    | E_Unary(_, Surf.U_Neg, p) -> infer_p p
+    | E_Hole(a) ->
+      let* () = report_hole a in
+      return Subst.default
+    | E_Const(a, _)
+    | E_Var(a, _)
+    | E_Bind(a, _, _)
+    | E_Abs(a, (Surf.Q_Fun | Surf.Q_Compr), _)
+    | E_App(a, _, _) -> throw (Sort(a, Prop))
 
-  in infer
+  let infer_ty : expr -> Ty.t tc =
+    fun e ->
+    let* (s, ty) = infer e in
+    return (Ty.subst s ty)
 
-let infer_ty : expr -> Ty.t tc =
-  fun e ->
-  let* (s, ty) = infer e in
-  return (Ty.subst s ty)
-
-let check_ty : expr -> (Scheme.t, error) result =
-  fun e -> run (bind (infer_ty e) generalize) (TEnv.empty, empty_ctxt)
-
+  (* The principal scheme of e, with the log of hole reports *)
+  let check_ty : expr -> (Scheme.t, error) result * string =
+    fun e -> run (bind (infer_ty e) generalize) (TEnv.empty, empty_ctxt)
 end

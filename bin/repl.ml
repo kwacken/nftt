@@ -15,13 +15,23 @@ module Interpreter = struct
   type state = { n : int }
 
   module Trans12 = Surf_trans12.Translate(struct type t = Location.loc end)
+  module Tc      = Surf_tc2.Tc(struct type t = Location.loc let show = Location.show end)
+
+  let check p =
+    match Trans12.surf2_of_surf1 p with
+    | Error(e) -> "error: " ^ (Surf_trans12.show_error (Location.show) e)
+    | Ok(p)    ->
+      let (r, log) = Tc.check_ty p in
+      log ^ Surf2.show_expr p ^ "\n: " ^
+      (match r with
+       | Ok(sch)  -> Tc.Scheme.show sch
+       | Error(e) -> "error: " ^ Tc.show_error e)
+
   let eval state s =
-    let p = Surf_trans01.surf1_of_string s in
-    let p = Trans12.surf2_of_surf1 p in
     let new_state = { n = state.n + 1 } in
-    (new_state, match p with
-      | Ok(p) -> (Surf2.show_expr p)
-      | Error(e) -> "error: " ^ (Surf_trans12.show_error (Location.show) e))
+    (new_state, match Surf_trans01.surf1_of_string s with
+      | p                 -> check p
+      | exception Failure(msg) -> "error: " ^ msg)
 end
 
 (* +-----------------------------------------------------------------+

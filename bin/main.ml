@@ -1,5 +1,8 @@
 open Nftt
 
+module Trans12 = Surf_trans12.Translate(struct type t = Location.loc end)
+module Tc      = Surf_tc2.Tc(struct type t = Location.loc let show = Location.show end)
+
 let usage_msg =
   Sys.executable_name ^ "[--verbose] [--repl] <file> [-o <output>]"
 
@@ -35,6 +38,15 @@ let _ =
       | exception _ -> prerr_endline ("error: could not open \'" ^ !output_file ^ "\'"); None
   in
 
-  let p = Surf_trans01.surf1_of_channel ~name:!input_file input in
-  Printf.fprintf (Option.value output ~default:stdout) "%s\n" (Surf1.show_expr (Location.pp_loc) p);
-  ()
+  let out = Option.value output ~default:stdout in
+  let p   = Surf_trans01.surf1_of_channel ~name:!input_file input in
+  match Trans12.surf2_of_surf1 p with
+  | Error(e) ->
+    prerr_endline ("error: " ^ Surf_trans12.show_error Location.show e); exit 1
+  | Ok(q)    ->
+    if !verbose then Printf.fprintf out "%s\n\n" (Surf2.show_expr q);
+    let (r, log) = Tc.check_ty q in
+    output_string out log;
+    match r with
+    | Ok(sch)  -> Printf.fprintf out "%s\n" (Tc.Scheme.show sch)
+    | Error(e) -> prerr_endline ("error: " ^ Tc.show_error e); exit 1
